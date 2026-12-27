@@ -83,10 +83,7 @@ fn dash_attedit_one_at_a_time_edits_the_selected_attributes() {
     let mut s = with_block();
     let h = handle(&insert(&mut s, 100.0, json!({"T": "abc"})));
     type_lines(&mut s, &["-attedit", "y", "", "T", "", "105,0", ""]);
-    assert!(s.prompt_text().contains("[Value/Layer/Color/Next] <N>"), "{}", s.prompt_text());
-    // Unsupported options say so and keep the prompt.
-    s.cmdline("p").unwrap();
-    assert!(s.log.iter().any(|l| l.contains("Position is not available yet")), "{:?}", s.log);
+    assert!(s.prompt_text().contains("[Value/Position/Height/Angle/Style/Layer/Color/Next] <N>"), "{}", s.prompt_text());
     type_lines(&mut s, &["v", "c", "b", "B", "v", "r", "replaced value", "n"]);
     assert!(s.running.is_none(), "{}", s.prompt_text());
     assert_eq!(value(&s, h, "T"), "replaced value");
@@ -108,4 +105,46 @@ fn attribute_tags_match_in_any_case_and_unknown_tags_are_reported() {
 
     let r = s.execute("attedit", &json!({"handle": h.hex(), "values": {"T": "four"}})).unwrap();
     assert_eq!(r, json!({"changed": 1}));
+}
+
+fn text(s: &Session, h: Handle, tag: &str) -> cadcraft_doc::Text {
+    let EntityKind::Insert(i) = &s.doc().unwrap().entity(h).unwrap().kind else { panic!("not an insert") };
+    i.attribs.iter().find(|a| a.tag == tag).unwrap().text.clone()
+}
+
+#[test]
+fn dash_attedit_one_at_a_time_moves_resizes_turns_and_restyles_an_attribute() {
+    let mut s = with_block();
+    s.execute("style", &json!({"name": "Notes", "font": "simplex"})).unwrap();
+    let h = handle(&insert(&mut s, 100.0, json!({})));
+    let before = text(&s, h, "T");
+    assert_eq!((before.insert.x, before.insert.y), (100.0, 1.0));
+    type_lines(&mut s, &["-attedit", "y", "", "T", "", "105,0", ""]);
+    // Position: Enter keeps it, a point moves the attribute there.
+    type_lines(&mut s, &["p", ""]);
+    assert_eq!(text(&s, h, "T").insert.x, 100.0);
+    type_lines(&mut s, &["p", "120,30"]);
+    // Height: a number, or a distance from the attribute; zero and junk are refused.
+    s.cmdline("h").unwrap();
+    assert!(s.prompt_text().contains("Specify new height"), "{}", s.prompt_text());
+    assert!(s.cmdline("0").is_err() || s.log.iter().any(|l| l.contains("positive height")));
+    s.cmdline("2.5").unwrap();
+    // Angle in degrees, then the text style by name in any case.
+    type_lines(&mut s, &["a", "90", "s", "notes"]);
+    s.cmdline("s").unwrap();
+    let _ = s.cmdline("missing");
+    assert!(s.log.iter().any(|l| l.contains("Cannot find text style")), "{:?}", s.log);
+    type_lines(&mut s, &["", "n"]);
+    assert!(s.running.is_none(), "{}", s.prompt_text());
+    let t = text(&s, h, "T");
+    assert_eq!((t.insert.x, t.insert.y), (120.0, 30.0));
+    assert_eq!(t.height, 2.5);
+    assert!((t.rotation - std::f64::consts::FRAC_PI_2).abs() < 1e-9, "{}", t.rotation);
+    assert_eq!(t.style, "Notes");
+    // The other attribute is untouched; one undo puts everything back.
+    let u = text(&s, h, "U");
+    assert_eq!((u.insert.x, u.insert.y, u.style.as_str()), (100.0, 2.0, before.style.as_str()));
+    s.execute("u", &json!({})).unwrap();
+    let t = text(&s, h, "T");
+    assert_eq!((t.insert.x, t.height, t.style.as_str()), (100.0, before.height, before.style.as_str()));
 }
