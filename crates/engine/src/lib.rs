@@ -9,6 +9,8 @@
 #![forbid(unsafe_code)]
 
 pub mod assoc;
+#[cfg(not(target_arch = "wasm32"))]
+mod atomic;
 pub mod audit;
 pub mod autosave;
 pub mod blockedit;
