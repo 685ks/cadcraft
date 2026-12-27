@@ -3,11 +3,12 @@
 //! time or by replacing a string in all of them. Attribute tags match in any case, as in AutoCAD.
 
 use cadcraft_doc::color::Color;
-use cadcraft_doc::{AttribProps, Common, EntityKind, Handle};
+use cadcraft_doc::{Attrib, AttribProps, Common, EntityKind, Handle};
+use cadcraft_geom::{Mat3, Vec2};
 use serde_json::{Map, Value, json};
 
 use crate::cmd::curves::KW;
-use crate::cmd::machines::{SelOutcome, SelectPhase};
+use crate::cmd::machines::{SelOutcome, SelectPhase, number};
 use crate::cmd::qselect::wildcard;
 use crate::cmd::{CommandSpec, bad, str_param, targets};
 use crate::{Accept, EngineError, Input, Interactive, Prompt, Result, Session, Step};
@@ -149,6 +150,40 @@ fn set_props(s: &mut Session, (h, k): (Handle, usize), f: impl FnOnce(&mut Attri
     Ok(())
 }
 
+/// Change attribute `k` of block reference `h` itself (position, height, angle, style).
+fn set_attrib(s: &mut Session, (h, k): (Handle, usize), f: impl FnOnce(&mut Attrib)) -> Result<()> {
+    s.doc_mut()?.modify_entity(h, |e| {
+        if let EntityKind::Insert(ins) = &mut e.kind
+            && let Some(a) = ins.attribs.get_mut(k)
+        {
+            f(a);
+        }
+    })?;
+    Ok(())
+}
+
+/// Attribute `k` of block reference `h`: its placement point, height, rotation and text style.
+fn current_text(s: &Session, (h, k): (Handle, usize)) -> Option<(Vec2, f64, f64, String)> {
+    let d = s.doc().ok()?;
+    let EntityKind::Insert(ins) = &d.entity(h)?.kind else { return None };
+    let t = &ins.attribs.get(k)?.text;
+    Some((t.justify_point(), t.height, t.rotation, t.style.clone()))
+}
+
+/// Move attribute `a` by `v` (its multiline text with it).
+fn move_attrib(a: &mut Attrib, v: Vec2) {
+    a.text.insert.x += v.x;
+    a.text.insert.y += v.y;
+    if let Some(p) = &mut a.text.align_pt {
+        p.x += v.x;
+        p.y += v.y;
+    }
+    a.transform_multiline(&Mat3::translate(v));
+}
+
+/// Largest text height -ATTEDIT accepts (drawing units).
+const MAX_HEIGHT: f64 = 1.0e9;
+
 /// The layer and colour attribute `k` of block reference `h` is drawn with: its own, else its
 /// definition's (layer 0 is the reference's layer).
 fn current_props(s: &Session, (h, k): (Handle, usize)) -> Option<(String, Color)> {
@@ -281,6 +316,10 @@ enum Stage {
     Layer,
     Color,
     TrueColor,
+    Position,
+    Height,
+    Angle,
+    Style,
     Find,
     Replace,
 }
@@ -356,7 +395,9 @@ impl Interactive for DashAtteditM {
             Stage::TagSpec => Prompt::new("Enter attribute tag specification", Accept::TEXT).default("*"),
             Stage::ValueSpec => Prompt::new("Enter attribute value specification", Accept::TEXT).default("*"),
             Stage::Select => Prompt::new("Select attributes", Accept::SELECT),
-            Stage::Option => Prompt::new("Enter an option", KW).kw(&["Value", "Layer", "Color", "Next"]).default("N"),
+            Stage::Option => {
+                Prompt::new("Enter an option", KW).kw(&["Value", "Position", "Height", "Angle", "Style", "Layer", "Color", "Next"]).default("N")
+            }
             Stage::ValueKind => Prompt::new("Enter type of value modification", KW).kw(&["Change", "Replace"]).default("R"),
             Stage::NewValue => Prompt::new("Enter new attribute value", Accept::TEXT),
             Stage::Layer => {
@@ -374,6 +415,41 @@ impl Interactive for DashAtteditM {
                 }
             }
             Stage::TrueColor => Prompt::new("Red, Green, Blue", NAME),
+            Stage::Position | Stage::Height | Stage::Angle | Stage::Style => {
+                let txt = self.items.get(self.cur).and_then(|it| current_text(s, *it));
+                let p = match self.stage {
+                    Stage::Position => Prompt::new("Specify new text insertion point <no change>", Accept::POINT),
+                    Stage::Height => {
+                        let p = Prompt::new("Specify new height", Accept::POINT_OR_NUMBER);
+                        match &txt {
+                            Some((_, h, _, _)) => p.default(format!("{h:.4}")),
+                            None => p,
+                        }
+                    }
+                    Stage::Angle => {
+                        let p = Prompt::new("Specify new rotation angle", Accept::POINT_OR_NUMBER);
+                        match &txt {
+                            Some((_, _, r, _)) => {
+                                let d = s.doc().ok();
+                                let (aunits, auprec) = d.map(|d| (d.header.i64("AUNITS", 0), d.header.i64("AUPREC", 0))).unwrap_or((0, 0));
+                                p.default(crate::units::format_angle(s.angle_settings().shown(*r), aunits, auprec))
+                            }
+                            None => p,
+                        }
+                    }
+                    _ => {
+                        let p = Prompt::new("Enter new text style", Accept::TEXT);
+                        match &txt {
+                            Some((_, _, _, st)) => p.default(st.clone()),
+                            None => p,
+                        }
+                    }
+                };
+                match (&txt, self.stage) {
+                    (Some((at, ..)), Stage::Position | Stage::Height | Stage::Angle) => p.base(*at),
+                    _ => p,
+                }
+            }
             Stage::Find => Prompt::new("Enter string to change", Accept::TEXT),
             Stage::Replace => Prompt::new("Enter new string", Accept::TEXT),
         }
@@ -432,6 +508,10 @@ impl Interactive for DashAtteditM {
                 Input::Keyword(k) if k == "Value" => self.stage = Stage::ValueKind,
                 Input::Keyword(k) if k == "Layer" => self.stage = Stage::Layer,
                 Input::Keyword(k) if k == "Color" => self.stage = Stage::Color,
+                Input::Keyword(k) if k == "Position" => self.stage = Stage::Position,
+                Input::Keyword(k) if k == "Height" => self.stage = Stage::Height,
+                Input::Keyword(k) if k == "Angle" => self.stage = Stage::Angle,
+                Input::Keyword(k) if k == "Style" => self.stage = Stage::Style,
                 Input::Keyword(_) | Input::Enter => {
                     self.cur += 1;
                     if self.cur >= self.items.len() {
@@ -439,14 +519,7 @@ impl Interactive for DashAtteditM {
                     }
                     self.show_current(s);
                 }
-                Input::Text(t) => {
-                    let tl = t.trim().to_ascii_lowercase();
-                    let later = ["Position", "Height", "Angle", "Style"];
-                    return match later.iter().find(|k| !tl.is_empty() && k.to_ascii_lowercase().starts_with(&tl)) {
-                        Some(k) => Err(EngineError::Other(format!("{k} is not available yet."))),
-                        None => Err(invalid_keyword()),
-                    };
-                }
+                Input::Text(_) => return Err(invalid_keyword()),
                 _ => {}
             },
             Stage::ValueKind => match &i {
@@ -492,6 +565,86 @@ impl Interactive for DashAtteditM {
                     };
                     if let Some(it) = self.items.get(self.cur).copied() {
                         set_props(s, it, |p| p.color = Some(c))?;
+                    }
+                }
+                self.stage = Stage::Option;
+            }
+            Stage::Position => {
+                let at = self.items.get(self.cur).and_then(|it| current_text(s, *it)).map(|t| t.0);
+                match (&i, at, self.items.get(self.cur).copied()) {
+                    (Input::Point(p), Some(at), Some(it)) => {
+                        let v = *p - at;
+                        if v.x.is_finite() && v.y.is_finite() {
+                            set_attrib(s, it, |a| move_attrib(a, v))?;
+                        }
+                    }
+                    (Input::Point(_) | Input::Enter, ..) => {}
+                    (Input::Text(_) | Input::Keyword(_), ..) => return Err(EngineError::Other("Requires a point.".into())),
+                    _ => return Ok(Step::Continue),
+                }
+                self.stage = Stage::Option;
+            }
+            Stage::Height => {
+                let at = self.items.get(self.cur).and_then(|it| current_text(s, *it)).map(|t| t.0);
+                let h = match (&i, at) {
+                    (Input::Point(p), Some(at)) => Some(at.dist(*p)),
+                    (Input::Text(t), _) => Some(number(t).ok_or_else(|| EngineError::Other("Requires a positive height.".into()))?),
+                    (Input::Enter, _) => None,
+                    _ => return Ok(Step::Continue),
+                };
+                if let Some(h) = h {
+                    if !(h.is_finite() && h > 0.0 && h <= MAX_HEIGHT) {
+                        return Err(EngineError::Other("Requires a positive height.".into()));
+                    }
+                    if let Some(it) = self.items.get(self.cur).copied() {
+                        set_attrib(s, it, |a| {
+                            a.text.height = h;
+                            if let Some(ml) = &mut a.multiline {
+                                ml.mtext.height = h;
+                            }
+                        })?;
+                    }
+                }
+                self.stage = Stage::Option;
+            }
+            Stage::Angle => {
+                let at = self.items.get(self.cur).and_then(|it| current_text(s, *it)).map(|t| t.0);
+                let r = match (&i, at) {
+                    (Input::Point(p), Some(at)) if at.dist(*p) > 0.0 => Some(at.angle_to(*p)),
+                    (Input::Point(_), _) => return Err(EngineError::Other("Requires a second point away from the first.".into())),
+                    (Input::Text(t), _) => Some(s.angle_settings().direction(t).ok_or_else(|| EngineError::Other("Requires an angle.".into()))?),
+                    (Input::Enter, _) => None,
+                    _ => return Ok(Step::Continue),
+                };
+                if let Some(r) = r.filter(|r| r.is_finite())
+                    && let Some(it) = self.items.get(self.cur).copied()
+                {
+                    let r = r.rem_euclid(std::f64::consts::TAU);
+                    set_attrib(s, it, |a| {
+                        a.text.rotation = r;
+                        if let Some(ml) = &mut a.multiline {
+                            ml.mtext.rotation = r;
+                        }
+                    })?;
+                }
+                self.stage = Stage::Option;
+            }
+            Stage::Style => {
+                let Some(t) = text else { return Ok(Step::Continue) };
+                let t = t.trim();
+                if !t.is_empty() {
+                    let name = s
+                        .doc()?
+                        .text_style(t)
+                        .map(|st| st.name.clone())
+                        .ok_or_else(|| EngineError::Other(format!("Cannot find text style \"{t}\".")))?;
+                    if let Some(it) = self.items.get(self.cur).copied() {
+                        set_attrib(s, it, |a| {
+                            a.text.style = name.clone();
+                            if let Some(ml) = &mut a.multiline {
+                                ml.mtext.style = name;
+                            }
+                        })?;
                     }
                 }
                 self.stage = Stage::Option;
